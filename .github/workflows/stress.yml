@@ -1,0 +1,90 @@
+name: stress
+on: push
+permissions:
+  contents: write
+jobs:
+  stress:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows, xray: Xray-windows-64.zip, exe: .exe }
+          - { os: macos-15, name: macos, xray: Xray-macos-arm64-v8a.zip, exe: "" }
+          - { os: ubuntu-latest, name: linux, xray: Xray-linux-64.zip, exe: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: dreamnail-v4
+    env:
+      R: ../results-${{ matrix.name }}.txt
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inject namespace
+        run: |
+          sed -i.bak "s|__UUID_NAMESPACE__|${{ secrets.UUID_NAMESPACE }}|g" crates/dreamnail-plat/src/netcfg.rs
+          echo "=== ${{ matrix.name }} ($(uname -a)) ===" > $R
+      - name: Unit tests (every crate)
+        env:
+          DREAMNAIL_NO_OTA: "1"
+        run: |
+          export DREAMNAIL_DATA_DIR=$(mktemp -d)
+          { echo "--- unit tests ---"; cargo test --release -p dreamnail-core -p dreamnail-plat -p dreamnail-ffi -p dreamnail-tunhelper 2>&1 | grep -E "test result|panicked|FAILED|^error" ; } | tee -a $R
+      - name: Build stress harness + helper + xray
+        run: |
+          cargo build --release -p dreamnail-ffi --example stress 2>&1 | tail -2
+          cargo build --release -p dreamnail-tunhelper 2>&1 | tail -2
+          cp target/release/dreamnail-tunhelper${{ matrix.exe }} target/release/examples/
+          curl -sSL --retry 3 -o x.zip https://github.com/XTLS/Xray-core/releases/download/v26.6.1/${{ matrix.xray }}
+          unzip -o -q x.zip "xray${{ matrix.exe }}" -d target/release/examples/
+          chmod +x target/release/examples/xray${{ matrix.exe }} || true
+          if [ "${{ matrix.name }}" = windows ]; then
+            curl -sSL --retry 3 -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+            unzip -o -q wintun.zip -d wintun_tmp && cp wintun_tmp/wintun/bin/amd64/wintun.dll target/release/examples/
+          fi
+          ls target/release/examples/ | head -20
+      - name: Stress (online)
+        env:
+          DN_U: ${{ secrets.DN_TEST_USER }}
+          DN_P: ${{ secrets.DN_TEST_PASS }}
+          DN_STRESS_MACHINE_OK: "1"
+          DREAMNAIL_NO_OTA: "1"
+          DREAMNAIL_TIMING: "1"
+        run: |
+          export DREAMNAIL_DATA_DIR=$(mktemp -d)
+          EX=$PWD/target/release/examples
+          export DREAMNAIL_XRAY=$EX/xray${{ matrix.exe }}
+          # sample memory / threads / handles of the stress process every 5 s
+          ( while sleep 5; do
+              if [ "${{ matrix.name }}" = windows ]; then
+                powershell -NoProfile -Command "Get-Process stress -ErrorAction SilentlyContinue | ForEach-Object { '{0} MB, {1} threads, {2} handles' -f [int]($_.WorkingSet64/1MB), $_.Threads.Count, $_.HandleCount }"
+              else
+                p=$(pgrep -x stress | head -1)
+                if [ -n "$p" ]; then
+                  if [ -d /proc/$p ]; then th=$(ls /proc/$p/task | wc -l); else th=$(ps -M -p $p | tail -n +2 | wc -l); fi
+                  echo "$(( $(ps -o rss= -p $p) / 1024 )) MB, $th threads"
+                fi
+              fi
+            done ) > ../samples.txt 2>&1 &
+          SAMPLER=$!
+          if [ "${{ matrix.name }}" = windows ]; then
+            timeout 2400 $EX/stress.exe online 10 2>&1 | tee ../stress.log || true
+          else
+            # root, so stealth's admin step needs no password box; perl = a timeout that exists on macOS too
+            # Ubuntu's sudo ignores -E, so hand every setting over explicitly
+            sudo env "PATH=$PATH" "DN_U=$DN_U" "DN_P=$DN_P" DN_STRESS_MACHINE_OK=1 DREAMNAIL_NO_OTA=1 DREAMNAIL_TIMING=1 \
+              "DREAMNAIL_DATA_DIR=$DREAMNAIL_DATA_DIR" "DREAMNAIL_XRAY=$DREAMNAIL_XRAY" \
+              perl -e 'alarm shift; exec @ARGV' 2400 $EX/stress online 10 2>&1 | tee ../stress.log || true
+          fi
+          kill $SAMPLER || true
+          { echo "--- stress ---"; cat ../stress.log; echo "--- process samples (first, middle, last) ---";
+            n=$(wc -l < ../samples.txt); head -2 ../samples.txt; sed -n "$((n/2))p" ../samples.txt; tail -2 ../samples.txt; } >> $R
+          grep -q "RESULT: PASS" ../stress.log
+      - name: Publish results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          touch $R
+          gh release create stress-${{ matrix.name }} $R --title stress-${{ matrix.name }} --notes x -R "$GITHUB_REPOSITORY"
